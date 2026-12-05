@@ -84,6 +84,12 @@
   nav.bottom button.on{color:var(--pri);background:#eef1f2}
   .consent p{margin:8px 0}
   .req{color:var(--bad)}
+  /* reloj de arena y estado de guardado */
+  .hg{display:inline-block;animation:hgflip 1.4s ease-in-out infinite}
+  @keyframes hgflip{0%,45%{transform:rotate(0)}55%,100%{transform:rotate(180deg)}}
+  button.busy:disabled{opacity:.9;cursor:progress}
+  #v-entry.saving .card:not(.savebar){pointer-events:none;opacity:.6}
+  .status .row{margin-top:10px}
 </style>
 </head>
 <body>
@@ -197,7 +203,7 @@
     </label>
   </div>
 
-  <div class="card">
+  <div class="card savebar">
     <div class="row">
       <button class="sec" id="e-cancel">Cancelar</button>
       <button class="ok" id="e-save" style="flex:1">Guardar entrada</button>
@@ -257,7 +263,7 @@
 "use strict";
 /* ================= CONFIGURACIÓN ================= */
 const CFG = {
-  version: "1.0.1",
+  version: "1.1",
   estudio: "CABINA-  ECOLÓGICA · Diario vacacional (EEG + HRV pre/post)",
   whatsapp: "527777911872",          // +52 777 791 1872
   maxSeg: { bonito: 120, dificil: 180 },
@@ -290,29 +296,45 @@ const DB = (() => {
         db.createObjectStore("entradas", {keyPath:"id"});
         db.createObjectStore("config");
       };
-      r.onsuccess = () => res(r.result);
-      r.onerror = () => { dbp = null; rej(r.error); };
-      r.onblocked = () => { dbp = null; rej(new Error("Base de datos bloqueada. Cierra otras pestañas del diario.")); };
+      r.onsuccess = () => {
+        const db = r.result;
+        // si el sistema cierra la conexión (p. ej. al pasar a segundo plano), se vuelve a abrir
+        db.onclose = () => { dbp = null; };
+        db.onversionchange = () => { db.close(); dbp = null; };
+        res(db);
+      };
+      r.onerror = () => rej(r.error);
+      r.onblocked = () => rej(new Error("La base de datos está bloqueada por otra pestaña del diario. Ciérrala e inténtalo de nuevo."));
     });
+    dbp.catch(() => { dbp = null; });   // un fallo al abrir no debe quedar “pegado” para siempre
     return dbp;
   }
-  async function tx(store, mode, fn){
-    const db = await open();
-    return new Promise((res, rej) => {
-      const t = db.transaction(store, mode);
-      const s = t.objectStore(store);
-      const out = fn(s);
-      t.oncomplete = () => res(out && "result" in out ? out.result : out);
-      t.onerror = () => rej(t.error);
-      t.onabort = () => rej(t.error || new Error("Transacción abortada"));
-    });
+  async function tx(store, mode, fn, retry = true){
+    try{
+      const db = await open();
+      return await new Promise((res, rej) => {
+        const t = db.transaction(store, mode);
+        const s = t.objectStore(store);
+        const out = fn(s);
+        t.oncomplete = () => res(out && "result" in out ? out.result : out);
+        t.onerror = () => rej(t.error);
+        t.onabort = () => rej(t.error || new Error("Transacción abortada"));
+      });
+    }catch(e){
+      // conexión cerrada por el sistema: se abre de nuevo y se reintenta una vez
+      if(retry && e && (e.name === "InvalidStateError" || e.name === "TransactionInactiveError")){
+        dbp = null; return tx(store, mode, fn, false);
+      }
+      throw e;
+    }
   }
   return {
     get:  (k)    => tx("config","readonly", s => s.get(k)),
     set:  (k,v)  => tx("config","readwrite", s => s.put(v,k)),
     all:  ()     => tx("entradas","readonly", s => s.getAll()),
     put:  (e)    => tx("entradas","readwrite", s => s.put(e)),
-    del:  (id)   => tx("entradas","readwrite", s => s.delete(id))
+    del:  (id)   => tx("entradas","readwrite", s => s.delete(id)),
+    getEntry: (id) => tx("entradas","readonly", s => s.get(id))
   };
 })();
 
@@ -437,13 +459,14 @@ function Recorder(host, key, maxSeg){
   bStop.onclick = () => { if(mr && mr.state==="recording") mr.stop(); };
   return {
     state: st,
-    isRecording: () => !!(mr && (mr.state==="recording" || (stream && stream.getTracks().some(t=>t.readyState==="live")))),
+    isRecording: () => !!(mr && mr.state==="recording"),
     hasContent: () => (st.modo==="audio" && st.blob) || (st.modo==="texto" && st.texto.trim().length>0)
   };
 }
 
 /* ================= APLICACIÓN ================= */
 let FLASH = null, CODE = null, recB = null, recD = null, scaleSet = {}, tragarse = null, sendMode = "pend";
+let SAVING = false, DRAFT = null, hintTimer = null;
 
 function show(v){
   ["setup","home","entry","send","list"].forEach(x => $("#v-"+x).classList.toggle("hidden", x!==v));
@@ -485,7 +508,7 @@ function initScales(root){
   });
 }
 function resetEntry(){
-  scaleSet = {}; tragarse = null;
+  scaleSet = {}; tragarse = null; DRAFT = null;
   $$("#v-entry .scale").forEach(sc => { $("input",sc).value = 5; const v=$(".val",sc); v.textContent="sin responder"; v.classList.add("unset"); });
   $$("#e-trag button").forEach(b=>b.classList.remove("on"));
   $("#e-tragint").classList.add("hidden");
@@ -498,7 +521,7 @@ function resetEntry(){
   msg($("#e-msg"),"");
   sortedEntries().then(es => {
     const last = es[es.length-1];
-    $("#e-since").textContent = last ? "desde tu última entrada (" + fmtFecha(last.fecha_iso) + ")" : "desde el cierre del semestre";
+    $("#e-since").textContent = last ? "desde tu última entrada (" + fmtFecha(last.fecha_iso) + ")" : "desde que saliste de las actividades cotidianas";
   });
 }
 
@@ -509,65 +532,155 @@ $$("#e-trag button").forEach(b => b.onclick = () => {
   if(tragarse!=="si") delete scaleSet.tragarse_intensidad;
 });
 
+/* ---------- guardar: reloj de arena, tiempo límite, reintento y copia de respaldo ---------- */
+const SAVE_TIMEOUT_MS = 30000;
+const HG = '<span class="hg">⏳</span>';
+
+function unsaved(){
+  const onEntry = !$("#v-entry").classList.contains("hidden");
+  return onEntry && !!((recB && (recB.hasContent() || recB.isRecording())) ||
+                       (recD && (recD.hasContent() || recD.isRecording())));
+}
+function withTimeout(p, ms){
+  return new Promise((res, rej) => {
+    const t = setTimeout(() => rej(Object.assign(new Error("tiempo agotado"), {timeout:true})), ms);
+    p.then(v => { clearTimeout(t); res(v); }, e => { clearTimeout(t); rej(e); });
+  });
+}
+function saveMsg(html, kind){
+  const el = $("#e-msg");
+  msg(el, html, kind);
+  setTimeout(() => el.scrollIntoView({ block:"center", behavior:"smooth" }), 50);   // que no lo tape la barra inferior
+}
+function setSaving(on){
+  SAVING = on;
+  const b = $("#e-save");
+  b.disabled = on; $("#e-cancel").disabled = on;
+  b.classList.toggle("busy", on);
+  b.innerHTML = on ? HG + " Guardando…" : "Guardar entrada";
+  $("#v-entry").classList.toggle("saving", on);
+}
+function startSaving(){
+  setSaving(true);
+  saveMsg(HG + " Guardando tu entrada en el teléfono… <b>No cierres esta pantalla ni cambies de pestaña.</b>", "info");
+  hintTimer = setTimeout(() => saveMsg(
+    HG + " Sigue guardando; está tardando más de lo normal. <b>Espera: tu grabación sigue aquí.</b>", "warn"), 8000);
+}
+function stopSaving(){ clearTimeout(hintTimer); setSaving(false); }
+
+function finishSaved(){
+  DRAFT = null;
+  if(navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(()=>{});
+  if($("#v-entry").classList.contains("hidden")) return;       // la persona ya está en otra pantalla
+  FLASH = "Entrada guardada ✓ Recuerda enviarla desde la pestaña <b>Enviar</b>.";
+  show("home");
+}
+// si el teléfono confirma tarde (después de mostrar el error), se cierra el ciclo sin duplicar la entrada
+async function lateOk(id){
+  if(SAVING || !DRAFT || DRAFT.id !== id) return;
+  try{ if(!(await DB.getEntry(id))) return; }catch(e){ return; }
+  if(SAVING || !DRAFT || DRAFT.id !== id) return;
+  finishSaved();
+}
+async function backupDraft(){
+  if(!DRAFT) return;
+  const e = DRAFT.entry, enc = new TextEncoder(), files = [];
+  const c = {...e}; delete c.audio_bonito; delete c.audio_dificil; delete c.enviada; delete c.enviada_iso;
+  files.push({ name:"entradas.json", data: enc.encode(JSON.stringify({
+    estudio: CFG.estudio, version_app: CFG.version, participante: safeCode(CODE), respaldo: true,
+    exportado_iso: localISO(), dispositivo: navigator.userAgent, n_entradas: 1, escalas_rango: "0-10",
+    afrontamiento_catalogo: Object.fromEntries(CFG.afrontamiento), entradas: [c] }, null, 2)) });
+  if(e.audio_bonito && e.bonito.archivo) files.push({ name:e.bonito.archivo, data:new Uint8Array(await e.audio_bonito.arrayBuffer()) });
+  if(e.audio_dificil && e.dificil.archivo) files.push({ name:e.dificil.archivo, data:new Uint8Array(await e.audio_dificil.arrayBuffer()) });
+  const name = `respaldo_${safeCode(CODE)}_E${pad(e.n)}_${stamp()}.zip`;
+  const blob = makeZip(files), file = new File([blob], name, { type:"application/zip" });
+  if(navigator.canShare && navigator.canShare({ files:[file] })){
+    try{ await navigator.share({ files:[file], title:name }); return; }
+    catch(err){ if(err && err.name === "AbortError") return; }
+  }
+  download(blob, name);
+}
+function showSaveError(err){
+  const why = err && err.timeout
+    ? "El teléfono no confirmó el guardado a tiempo."
+    : "Detalle técnico: " + esc(((err && err.name) ? err.name + " – " : "") + ((err && err.message) || err || "error desconocido"));
+  saveMsg(`<b>⚠ No se pudo guardar tu entrada.</b> ${why}<br><b>Tu grabación NO se ha perdido:</b> sigue en esta pantalla. No salgas todavía.
+    <div class="row"><button type="button" class="ok" id="e-retry">Intentar guardar de nuevo</button>
+    <button type="button" class="sec" id="e-backup">Guardar copia de seguridad</button></div>`, "err");
+  $("#e-retry").onclick = () => $("#e-save").click();
+  $("#e-backup").onclick = () => backupDraft().catch(x => msg($("#e-msg"), "No se pudo crear la copia: " + esc(x.message || x), "err"));
+}
+
 $("#e-cancel").onclick = () => {
-  if((recB && (recB.hasContent()||recB.isRecording())) || (recD && (recD.hasContent()||recD.isRecording())))
-    if(!confirm("¿Salir sin guardar? Se perderá lo que grabaste.")) return;
+  if(SAVING) return;
+  if(unsaved() && !confirm("¿Salir sin guardar? Se perderá lo que grabaste.")) return;
   show("home");
 };
 
 $("#e-save").onclick = async () => {
+  if(SAVING) return;
   const m = $("#e-msg");
-  const btn = $("#e-save");
-  btn.disabled = true;
-  try {
-  msg(m,"Comprobando respuestas…");
   if(recB.isRecording() || recD.isRecording()){ msg(m,"Detén la grabación antes de guardar.","err"); return; }
   const faltan = [];
   ["estres","sueno","descanso","animo"].forEach(k => { if(!(k in scaleSet)) faltan.push(k); });
   if(!tragarse) faltan.push("tragarse");
   if(!recB.hasContent()) faltan.push("lo más bonito");
   if(!recD.hasContent()) faltan.push("lo más difícil");
-  if(faltan.length && !confirm("Te faltan algunas respuestas ("+faltan.length+"). ¿Guardar así de todos modos?")) { msg(m,"Guardado cancelado. Puedes completar las respuestas o volver a intentar.","warn"); return; }
-  msg(m,"Guardando entrada en el dispositivo…");
+  if(faltan.length && !confirm("Te faltan algunas respuestas ("+faltan.length+"). ¿Guardar así de todos modos?")) return;
 
-  const es = await sortedEntries();
-  const last = es[es.length-1];
-  const now = new Date();
-  const n = es.reduce((a,e)=>Math.max(a,e.n||0),0) + 1;
-  const pack = (rec, cual) => {
-    const s = rec.state;
-    if(s.modo==="audio" && s.blob){
-      return { modo:"audio", archivo:`audio/${safeCode(CODE)}_E${pad(n)}_${cual}.${extFor(s.mime)}`, mime:s.mime, duracion_s:s.dur, texto:null, _blob:s.blob };
-    }
-    if(s.modo==="texto" && s.texto.trim()) return { modo:"texto", archivo:null, mime:null, duracion_s:null, texto:s.texto.trim() };
-    return { modo:"vacio", archivo:null, mime:null, duracion_s:null, texto:null };
-  };
-  const b = pack(recB,"bonito"), d = pack(recD,"dificil");
-  const entry = {
-    id: "E" + now.getTime(),
-    n,
-    fecha_iso: localISO(now),
-    dias_desde_anterior: last ? +((now - new Date(last.fecha_iso))/86400000).toFixed(2) : null,
-    escalas: {
-      estres: scaleSet.estres ?? null, sueno: scaleSet.sueno ?? null,
-      descanso: scaleSet.descanso ?? null, animo: scaleSet.animo ?? null
-    },
-    tragarse: { respuesta: tragarse, intensidad: tragarse==="si" ? (scaleSet.tragarse_intensidad ?? null) : null },
-    afrontamiento: $$("#e-coping input:checked").map(i=>i.value),
-    afrontamiento_otro: $("#e-otro").value.trim() || null,
-    bonito: b, dificil: d,
-    enviada: false, enviada_iso: null
-  };
-  // los blobs se guardan aparte del objeto descriptivo
-  entry.audio_bonito = b._blob || null; delete b._blob;
-  entry.audio_dificil = d._blob || null; delete d._blob;
-    await DB.put(entry);
-    if(navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(()=>{});
-    FLASH = "Entrada guardada ✓ Recuerda enviarla desde la pestaña <b>Enviar</b>.";
-    show("home");
+  startSaving();
+  try{
+    const es = await withTimeout(sortedEntries(), SAVE_TIMEOUT_MS);
+    const now = DRAFT ? DRAFT.now : new Date();
+    const id = DRAFT ? DRAFT.id : "E" + now.getTime();       // en un reintento se reutiliza el mismo id: no se duplica
+    const prev = es.filter(e => e.id !== id);
+    const last = prev[prev.length-1];
+    const n = DRAFT ? DRAFT.n : prev.reduce((a,e)=>Math.max(a,e.n||0),0) + 1;
+    const pack = (rec, cual) => {
+      const s = rec.state;
+      if(s.modo==="audio" && s.blob){
+        return { modo:"audio", archivo:`audio/${safeCode(CODE)}_E${pad(n)}_${cual}.${extFor(s.mime)}`, mime:s.mime, duracion_s:s.dur, texto:null, _blob:s.blob };
+      }
+      if(s.modo==="texto" && s.texto.trim()) return { modo:"texto", archivo:null, mime:null, duracion_s:null, texto:s.texto.trim() };
+      return { modo:"vacio", archivo:null, mime:null, duracion_s:null, texto:null };
+    };
+    const b = pack(recB,"bonito"), d = pack(recD,"dificil");
+    const entry = {
+      id, n,
+      fecha_iso: localISO(now),
+      dias_desde_anterior: last ? +((now - new Date(last.fecha_iso))/86400000).toFixed(2) : null,
+      escalas: {
+        estres: scaleSet.estres ?? null, sueno: scaleSet.sueno ?? null,
+        descanso: scaleSet.descanso ?? null, animo: scaleSet.animo ?? null
+      },
+      tragarse: { respuesta: tragarse, intensidad: tragarse==="si" ? (scaleSet.tragarse_intensidad ?? null) : null },
+      afrontamiento: $$("#e-coping input:checked").map(i=>i.value),
+      afrontamiento_otro: $("#e-otro").value.trim() || null,
+      bonito: b, dificil: d,
+      enviada: false, enviada_iso: null
+    };
+    // los blobs se guardan aparte del objeto descriptivo
+    entry.audio_bonito = b._blob || null; delete b._blob;
+    entry.audio_dificil = d._blob || null; delete d._blob;
+    DRAFT = { id, n, now, entry };                          // se conserva hasta confirmar el guardado
+
+    const putP = DB.put(entry);
+    putP.then(() => lateOk(id), () => {});
+    await withTimeout(putP, SAVE_TIMEOUT_MS);
+    // verificación: la entrada debe poder leerse de vuelta, con sus audios completos
+    const chk = await withTimeout(DB.getEntry(id), 10000);
+    if(!chk) throw new Error("La entrada no aparece después de guardarla.");
+    if((chk.audio_bonito?.size||0) !== (entry.audio_bonito?.size||0) ||
+       (chk.audio_dificil?.size||0) !== (entry.audio_dificil?.size||0))
+      throw new Error("El audio no se guardó completo.");
+    stopSaving();
+    finishSaved();
   }catch(err){
-    msg(m, "No se pudo guardar: " + esc(err.message || err), "err");
-  } finally { btn.disabled = false; }
+    console.error(err);
+    stopSaving();
+    if(DRAFT) showSaveError(err);
+    else saveMsg("<b>⚠ No se pudo guardar.</b> " + esc((err && err.message) || err) + " Tu información sigue en esta pantalla; inténtalo de nuevo.", "err");
+  }
 };
 
 /* ---------- enviar ---------- */
@@ -692,11 +805,15 @@ $("#h-ics").onclick = () => {
 /* ---------- arranque ---------- */
 $$("#nav button").forEach(b => b.onclick = () => {
   const cur = $$("section").find(s=>!s.classList.contains("hidden"))?.id;
-  if(cur==="v-entry" && b.dataset.v!=="entry" &&
-     ((recB && (recB.hasContent()||recB.isRecording())) || (recD && (recD.hasContent()||recD.isRecording()))) &&
-     !confirm("¿Salir sin guardar la entrada?")) return;
+  if(SAVING){
+    saveMsg(HG + " Estamos guardando tu entrada. <b>Espera a que termine</b> antes de cambiar de pestaña.", "warn");
+    return;
+  }
+  if(cur==="v-entry" && b.dataset.v==="entry") return;       // ya estás aquí: no borres lo grabado
+  if(unsaved() && !confirm("¿Salir sin guardar la entrada? Se perderá lo que grabaste.")) return;
   show(b.dataset.v);
 });
+window.addEventListener("beforeunload", e => { if(SAVING || unsaved()){ e.preventDefault(); e.returnValue = ""; } });
 $("#h-new").onclick = () => show("entry");
 $("#c-go").onclick = async () => {
   const m = $("#c-msg");
